@@ -1,0 +1,128 @@
+{
+  "name": "4. Weekly Archive & Prune Completed Jobs (90+ Days)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                0
+              ],
+              "triggerAtHour": 3,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "cron-archive-1",
+      "name": "Sundays at 3:00 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        160,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH batch AS (\n  SELECT txn_id\n  FROM membership_jobs\n  WHERE status = 'completed'\n    AND created_at < NOW() - INTERVAL '90 days'\n  ORDER BY created_at ASC\n  LIMIT 1000\n  FOR UPDATE SKIP LOCKED\n),\nmoved AS (\n  DELETE FROM membership_jobs mj\n  USING batch\n  WHERE mj.txn_id = batch.txn_id\n  RETURNING mj.*\n),\ninserted AS (\n  INSERT INTO membership_jobs_archive (txn_id, email, status, retry_count, next_retry_at, last_error, created_at, locked_at)\n  SELECT txn_id, email, status, retry_count, next_retry_at, last_error, created_at, locked_at\n  FROM moved\n  ON CONFLICT (txn_id) DO NOTHING\n  RETURNING txn_id\n)\nSELECT COUNT(*)::int AS archived_count FROM inserted;"
+      },
+      "id": "pg-archive-batch-1",
+      "name": "Archive 1,000-Row Batch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        400,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.archived_count }}",
+              "rightValue": 1000,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ]
+        }
+      },
+      "id": "if-more-rows-1",
+      "name": "More Rows Remaining?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        640,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "amount": 2,
+        "unit": "seconds"
+      },
+      "id": "wait-2s-1",
+      "name": "Pause 2 Seconds",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        180
+      ]
+    }
+  ],
+  "connections": {
+    "Sundays at 3:00 AM": {
+      "main": [
+        [
+          {
+            "node": "Archive 1,000-Row Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Archive 1,000-Row Batch": {
+      "main": [
+        [
+          {
+            "node": "More Rows Remaining?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "More Rows Remaining?": {
+      "main": [
+        [
+          {
+            "node": "Pause 2 Seconds",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Pause 2 Seconds": {
+      "main": [
+        [
+          {
+            "node": "Archive 1,000-Row Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

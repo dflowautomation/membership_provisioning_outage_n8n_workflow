@@ -1,0 +1,415 @@
+{
+  "name": "3. DLQ Inspector & Replay (Secured + RBAC)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dlq-command",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "wh-slack-dlq-1",
+      "name": "Slack /dlq Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        160,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.SLACK_SIGNING_SECRET;\nconst headers = $json.headers || {};\nconst timestamp = Number(headers['x-slack-request-timestamp'] || headers['X-Slack-Request-Timestamp']);\nconst receivedSig = headers['x-slack-signature'] || headers['X-Slack-Signature'] || '';\nconst rawBody = $json.rawBody ? $json.rawBody.toString('utf8') : '';\nconst now = Math.floor(Date.now() / 1000);\n\nif (!secret || !timestamp || !receivedSig || Math.abs(now - timestamp) > 300) {\n  return [{ json: { verified: false, reason: 'Invalid or expired Slack request' } }];\n}\n\nconst baseString = `v0:${timestamp}:${rawBody}`;\nconst expectedSig = 'v0=' + crypto.createHmac('sha256', secret).update(baseString).digest('hex');\nconst a = Buffer.from(receivedSig, 'utf8');\nconst b = Buffer.from(expectedSig, 'utf8');\nconst valid = a.length === b.length && crypto.timingSafeEqual(a, b);\n\nif (!valid) {\n  return [{ json: { verified: false, reason: 'Invalid Slack HMAC signature' } }];\n}\n\nconst body = $json.body || {};\nconst text = (body.text || 'list').trim();\nconst [subcmd, target] = text.split(/\\s+/);\nconst userId = body.user_id || '';\nconst channelId = body.channel_id || '';\n\nconst adminUsers = ($env.SLACK_ADMIN_USER_IDS || '').split(',').map(s => s.trim()).filter(Boolean);\nconst opsChannel = ($env.SLACK_OPS_CHANNEL_ID || '').trim();\nconst isAuthorized = adminUsers.includes(userId) || (opsChannel && channelId === opsChannel);\n\nlet action = 'list';\nif (subcmd === 'replay') {\n  action = isAuthorized ? (target === 'all' ? 'replay_all' : 'replay_one') : 'denied';\n}\n\nreturn [{ json: { verified: true, action, target: target || '', user_id: userId, channel_id: channelId } }];"
+      },
+      "id": "code-verify-slack-1",
+      "name": "Verify Slack Signature & RBAC",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.verified }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ]
+        }
+      },
+      "id": "if-slack-valid-1",
+      "name": "Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        600,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: $json.reason || 'Unauthorized' }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "resp-slack-401-1",
+      "name": "Return 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        840,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "list",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "list"
+            },
+            {
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "replay_one",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "replay_one"
+            },
+            {
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "replay_all",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "replay_all"
+            },
+            {
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "denied",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "denied"
+            }
+          ]
+        }
+      },
+      "id": "switch-dlq-1",
+      "name": "Route /dlq Command",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        840,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT txn_id, email, retry_count, last_error, created_at FROM membership_jobs WHERE status = 'dlq' ORDER BY created_at DESC LIMIT 20;"
+      },
+      "id": "pg-dlq-list-1",
+      "name": "Query DLQ Jobs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.txn_id);\nif (rows.length === 0) {\n  return [{ json: { response_type: 'in_channel', text: ':white_check_mark: DLQ is empty.' } }];\n}\nconst lines = rows.map(r => `\u2022 \\`${r.txn_id}\\` (${r.email}) \u2014 retries: ${r.retry_count} \u2014 ${r.last_error || 'N/A'}`);\nreturn [{ json: { response_type: 'in_channel', text: `*DLQ Jobs (${rows.length}):*\\n${lines.join('\\n')}` } }];"
+      },
+      "id": "code-format-list-1",
+      "name": "Format DLQ List",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE membership_jobs SET status = 'pending', retry_count = 0, next_retry_at = NOW(), last_error = NULL WHERE status = 'dlq' AND txn_id = '{{ $json.target }}' RETURNING txn_id;"
+      },
+      "id": "pg-dlq-replay-one-1",
+      "name": "Replay Single DLQ Job",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.txn_id);\nconst text = rows.length > 0\n  ? `:arrows_counterclockwise: Re-queued DLQ job \\`${rows[0].txn_id}\\` for immediate retry.`\n  : `:warning: No DLQ job found matching that transaction ID.`;\nreturn [{ json: { response_type: 'in_channel', text } }];"
+      },
+      "id": "code-format-one-1",
+      "name": "Format Single Replay",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE membership_jobs SET status = 'pending', retry_count = 0, next_retry_at = NOW(), last_error = NULL WHERE status = 'dlq' RETURNING txn_id;"
+      },
+      "id": "pg-dlq-replay-all-1",
+      "name": "Replay All DLQ Jobs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.txn_id);\nreturn [{ json: { response_type: 'in_channel', text: `:arrows_counterclockwise: Re-queued ${rows.length} DLQ job(s) for immediate retry.` } }];"
+      },
+      "id": "code-format-all-1",
+      "name": "Format Replay All",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ response_type: 'ephemeral', text: ':no_entry: You are not authorized to replay DLQ jobs. Run this command from the designated ops channel or contact an admin.' }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-rbac-denied-1",
+      "name": "Return Ephemeral RBAC Denial",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-slack-200-1",
+      "name": "Return Slack 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1600,
+        180
+      ]
+    }
+  ],
+  "connections": {
+    "Slack /dlq Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Slack Signature & RBAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Slack Signature & RBAC": {
+      "main": [
+        [
+          {
+            "node": "Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Route /dlq Command",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 401 Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route /dlq Command": {
+      "main": [
+        [
+          {
+            "node": "Query DLQ Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Replay Single DLQ Job",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Replay All DLQ Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Ephemeral RBAC Denial",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query DLQ Jobs": {
+      "main": [
+        [
+          {
+            "node": "Format DLQ List",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format DLQ List": {
+      "main": [
+        [
+          {
+            "node": "Return Slack 200 OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Replay Single DLQ Job": {
+      "main": [
+        [
+          {
+            "node": "Format Single Replay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Single Replay": {
+      "main": [
+        [
+          {
+            "node": "Return Slack 200 OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Replay All DLQ Jobs": {
+      "main": [
+        [
+          {
+            "node": "Format Replay All",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Replay All": {
+      "main": [
+        [
+          {
+            "node": "Return Slack 200 OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

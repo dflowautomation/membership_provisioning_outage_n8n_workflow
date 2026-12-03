@@ -1,0 +1,15 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
+
+# Local n8n / Postgres data
+n8n_data/
+pg_data/

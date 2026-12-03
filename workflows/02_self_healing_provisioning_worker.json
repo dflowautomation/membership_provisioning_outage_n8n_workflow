@@ -1,0 +1,448 @@
+{
+  "name": "2. Self-Healing Provisioning Worker (Slack + PagerDuty + Welcome Email)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "cron-1",
+      "name": "Every 1 Minute",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        160,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH claimed AS (\n  SELECT txn_id\n  FROM membership_jobs\n  WHERE (status = 'pending' AND next_retry_at <= NOW())\n     OR (status = 'processing' AND locked_at < NOW() - INTERVAL '5 minutes')\n  ORDER BY created_at ASC\n  LIMIT 20\n  FOR UPDATE SKIP LOCKED\n)\nUPDATE membership_jobs AS mj\nSET status = 'processing', locked_at = NOW()\nFROM claimed\nWHERE mj.txn_id = claimed.txn_id\nRETURNING mj.*;"
+      },
+      "id": "pg-fetch-1",
+      "name": "Fetch Pending Jobs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        380,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.your-membership-system.com/v1/members",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $json.txn_id }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "email",
+              "value": "={{ $json.email }}"
+            },
+            {
+              "name": "txn_id",
+              "value": "={{ $json.txn_id }}"
+            }
+          ]
+        }
+      },
+      "id": "http-provision-1",
+      "name": "Create Member Record",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "onError": "continueErrorOutput",
+      "position": [
+        620,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE membership_jobs SET status = 'completed', last_error = NULL WHERE txn_id = '{{ $json.txn_id }}' AND status != 'completed' RETURNING txn_id, email;"
+      },
+      "id": "pg-success-1",
+      "name": "Mark Completed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        880,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.email }}",
+        "subject": "Your Membership Is Ready!",
+        "message": "Welcome aboard! Your membership account (Ref: {{ $json.txn_id }}) is now fully active. You can log in anytime with full access."
+      },
+      "id": "gmail-welcome-1",
+      "name": "Send Welcome Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "onError": "continueRegularOutput",
+      "position": [
+        1120,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nif (items.length === 0) return [];\nreturn [{ json: { completed_in_batch: items.length } }];"
+      },
+      "id": "code-agg-success-1",
+      "name": "Aggregate Completed Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH prev AS (\n  SELECT alert_key, pd_escalated\n  FROM alert_state\n  WHERE alert_key = 'membership_outage'\n    AND is_outage_active = TRUE\n    AND NOT EXISTS (SELECT 1 FROM membership_jobs WHERE status IN ('pending', 'processing'))\n  FOR UPDATE\n),\nupdated AS (\n  UPDATE alert_state a\n  SET is_outage_active = FALSE,\n      last_sent_at = '1970-01-01',\n      outage_started_at = NULL,\n      pd_escalated = FALSE\n  FROM prev\n  WHERE a.alert_key = prev.alert_key\n  RETURNING a.alert_key, prev.pd_escalated AS was_pd_escalated\n)\nSELECT alert_key, was_pd_escalated,\n  (SELECT COUNT(*) FROM membership_jobs WHERE status = 'dlq') AS dlq_remaining\nFROM updated;"
+      },
+      "id": "pg-recovery-1",
+      "name": "Check Backlog Cleared",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1360,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "channel": "#ops-alerts",
+        "text": "=:white_check_mark: *Membership System Recovered*\n\u2022 All pending membership signups have been provisioned automatically.\n\u2022 *Jobs in DLQ needing review:* {{ $json.dlq_remaining }}"
+      },
+      "id": "slack-recovery-1",
+      "name": "Send Recovery Slack Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1620,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.was_pd_escalated }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ]
+        }
+      },
+      "id": "if-pd-resolve-1",
+      "name": "Was Escalated to PagerDuty?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1620,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://events.pagerduty.com/v2/enqueue",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"routing_key\": \"{{ $env.PAGERDUTY_ROUTING_KEY }}\",\n  \"event_action\": \"resolve\",\n  \"dedup_key\": \"membership-provisioning-outage\"\n}"
+      },
+      "id": "http-pd-resolve-1",
+      "name": "Resolve PagerDuty Incident",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "onError": "continueRegularOutput",
+      "position": [
+        1860,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const retryCount = ($json.retry_count || 0) + 1;\nconst maxRetries = 5;\nconst backoffMinutes = Math.pow(2, retryCount);\nconst nextStatus = retryCount >= maxRetries ? 'dlq' : 'pending';\n\nreturn {\n  txn_id: $json.txn_id,\n  retry_count: retryCount,\n  next_status: nextStatus,\n  backoff_minutes: backoffMinutes,\n  error_msg: ($json.error?.message || 'Membership API unreachable').replace(/'/g, \"''\")\n};"
+      },
+      "id": "code-backoff-1",
+      "name": "Calculate Backoff & DLQ",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE membership_jobs SET retry_count = {{ $json.retry_count }}, status = '{{ $json.next_status }}', next_retry_at = NOW() + INTERVAL '{{ $json.backoff_minutes }} minutes', last_error = '{{ $json.error_msg }}' WHERE txn_id = '{{ $json.txn_id }}' RETURNING txn_id, status, last_error;"
+      },
+      "id": "pg-retry-1",
+      "name": "Schedule Retry or DLQ",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1120,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nif (items.length === 0) return [];\n\nconst failedCount = items.length;\nconst dlqCount = items.filter(i => i.json.status === 'dlq').length;\nconst sampleTxns = items.slice(0, 5).map(i => i.json.txn_id).join(', ');\nconst lastError = items[0].json.last_error || 'Membership API unreachable';\n\nreturn [{\n  json: {\n    failed_count: failedCount,\n    dlq_count: dlqCount,\n    sample_txns: sampleTxns,\n    last_error: lastError\n  }\n}];"
+      },
+      "id": "code-aggregate-1",
+      "name": "Aggregate Failed Batch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE alert_state SET is_outage_active = TRUE, outage_started_at = COALESCE(outage_started_at, NOW()), last_sent_at = NOW() WHERE alert_key = 'membership_outage' AND last_sent_at < NOW() - INTERVAL '15 minutes' RETURNING alert_key, last_sent_at;"
+      },
+      "id": "pg-cooldown-1",
+      "name": "Check Alert Cooldown",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1620,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "channel": "#ops-alerts",
+        "text": "=:rotating_light: *Membership Provisioning Outage Detected*\n\u2022 *Failed in this batch:* {{ $('Aggregate Failed Batch').item.json.failed_count }} signup(s)\n\u2022 *Moved to DLQ:* {{ $('Aggregate Failed Batch').item.json.dlq_count }}\n\u2022 *Sample Txn IDs:* {{ $('Aggregate Failed Batch').item.json.sample_txns }}\n\u2022 *Error:* {{ $('Aggregate Failed Batch').item.json.last_error }}\n_Jobs are retrying automatically with exponential backoff. Alerts muted for 15 minutes._"
+      },
+      "id": "slack-alert-1",
+      "name": "Send Deduplicated Slack Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1860,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE alert_state SET pd_escalated = TRUE WHERE alert_key = 'membership_outage' AND is_outage_active = TRUE AND pd_escalated = FALSE AND outage_started_at <= NOW() - INTERVAL '15 minutes' RETURNING alert_key, outage_started_at;"
+      },
+      "id": "pg-pd-check-1",
+      "name": "Check PagerDuty Escalation",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1620,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://events.pagerduty.com/v2/enqueue",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"routing_key\": \"{{ $env.PAGERDUTY_ROUTING_KEY }}\",\n  \"event_action\": \"trigger\",\n  \"dedup_key\": \"membership-provisioning-outage\",\n  \"payload\": {\n    \"summary\": \"Membership provisioning outage active for more than 15 minutes\",\n    \"source\": \"n8n-membership-worker\",\n    \"severity\": \"critical\",\n    \"custom_details\": {\n      \"failed_in_batch\": {{ $('Aggregate Failed Batch').item.json.failed_count }},\n      \"dlq_count\": {{ $('Aggregate Failed Batch').item.json.dlq_count }},\n      \"sample_txns\": {{ JSON.stringify($('Aggregate Failed Batch').item.json.sample_txns) }},\n      \"last_error\": {{ JSON.stringify($('Aggregate Failed Batch').item.json.last_error) }}\n    }\n  }\n}"
+      },
+      "id": "http-pd-trigger-1",
+      "name": "Trigger PagerDuty Incident",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "onError": "continueRegularOutput",
+      "position": [
+        1860,
+        600
+      ]
+    }
+  ],
+  "connections": {
+    "Every 1 Minute": {
+      "main": [
+        [
+          {
+            "node": "Fetch Pending Jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Pending Jobs": {
+      "main": [
+        [
+          {
+            "node": "Create Member Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Member Record": {
+      "main": [
+        [
+          {
+            "node": "Mark Completed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Calculate Backoff & DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Completed": {
+      "main": [
+        [
+          {
+            "node": "Send Welcome Email",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Aggregate Completed Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Completed Batch": {
+      "main": [
+        [
+          {
+            "node": "Check Backlog Cleared",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Backlog Cleared": {
+      "main": [
+        [
+          {
+            "node": "Send Recovery Slack Alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Was Escalated to PagerDuty?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Was Escalated to PagerDuty?": {
+      "main": [
+        [
+          {
+            "node": "Resolve PagerDuty Incident",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Calculate Backoff & DLQ": {
+      "main": [
+        [
+          {
+            "node": "Schedule Retry or DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Retry or DLQ": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Failed Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Failed Batch": {
+      "main": [
+        [
+          {
+            "node": "Check Alert Cooldown",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Check PagerDuty Escalation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Alert Cooldown": {
+      "main": [
+        [
+          {
+            "node": "Send Deduplicated Slack Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check PagerDuty Escalation": {
+      "main": [
+        [
+          {
+            "node": "Trigger PagerDuty Incident",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

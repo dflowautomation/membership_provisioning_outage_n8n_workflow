@@ -1,0 +1,218 @@
+{
+  "name": "1. Payment Capture & Member UX (Stripe Verified + Deduped Email)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "payment-succeeded",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "wh-stripe-1",
+      "name": "Stripe Payment Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        160,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.STRIPE_WEBHOOK_SECRET;\nconst headers = $json.headers || {};\nconst sigHeader = headers['stripe-signature'] || headers['Stripe-Signature'] || '';\nconst rawBody = $json.rawBody ? $json.rawBody.toString('utf8') : JSON.stringify($json.body || {});\n\nif (!secret || !sigHeader) {\n  return [{ json: { verified: false, reason: 'Missing secret or signature header' } }];\n}\n\nconst parts = Object.fromEntries(sigHeader.split(',').map(p => p.split('=')));\nconst timestamp = Number(parts.t);\nconst receivedSig = parts.v1 || '';\nconst now = Math.floor(Date.now() / 1000);\n\nif (!timestamp || Math.abs(now - timestamp) > 300) {\n  return [{ json: { verified: false, reason: 'Timestamp outside 300s replay window' } }];\n}\n\nconst expectedSig = crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');\nconst a = Buffer.from(receivedSig, 'utf8');\nconst b = Buffer.from(expectedSig, 'utf8');\nconst valid = a.length === b.length && crypto.timingSafeEqual(a, b);\n\nif (!valid) {\n  return [{ json: { verified: false, reason: 'Invalid Stripe HMAC signature' } }];\n}\n\nconst event = typeof $json.body === 'string' ? JSON.parse($json.body) : ($json.body || {});\nconst obj = event.data?.object || {};\nconst txn_id = obj.payment_intent || obj.id || event.id;\nconst email = obj.customer_details?.email || obj.receipt_email || '';\n\nreturn [{ json: { verified: true, txn_id, email } }];"
+      },
+      "id": "code-verify-stripe-1",
+      "name": "Verify Stripe Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.verified }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ]
+        }
+      },
+      "id": "if-stripe-valid-1",
+      "name": "Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        600,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: $json.reason || 'Unauthorized' }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "resp-401-1",
+      "name": "Return 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        840,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH inserted AS (\n  INSERT INTO membership_jobs (txn_id, email, status)\n  VALUES ('{{ $json.txn_id }}', '{{ $json.email }}', 'pending')\n  ON CONFLICT (txn_id) DO NOTHING\n  RETURNING txn_id, email\n)\nSELECT\n  '{{ $json.txn_id }}' AS txn_id,\n  '{{ $json.email }}' AS email,\n  EXISTS (SELECT 1 FROM inserted) AS is_new_signup;"
+      },
+      "id": "pg-insert-job-1",
+      "name": "Log Payment Idempotently",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        840,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ received: true, txn_id: $json.txn_id, deduplicated: !$json.is_new_signup }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "resp-200-1",
+      "name": "Return 200 OK to Stripe",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1080,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.is_new_signup }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ]
+        }
+      },
+      "id": "if-new-signup-1",
+      "name": "New Signup?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1080,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.email }}",
+        "subject": "Payment Received \u2014 Setting Up Your Membership",
+        "message": "Thanks for your payment (Ref: {{ $json.txn_id }})! We are setting up your membership account now and will send a confirmation email as soon as your access is ready."
+      },
+      "id": "gmail-receipt-1",
+      "name": "Send Payment Receipt Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "onError": "continueRegularOutput",
+      "position": [
+        1320,
+        280
+      ]
+    }
+  ],
+  "connections": {
+    "Stripe Payment Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Stripe Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Stripe Signature": {
+      "main": [
+        [
+          {
+            "node": "Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Log Payment Idempotently",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 401 Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Payment Idempotently": {
+      "main": [
+        [
+          {
+            "node": "Return 200 OK to Stripe",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "New Signup?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New Signup?": {
+      "main": [
+        [
+          {
+            "node": "Send Payment Receipt Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  }
+}
